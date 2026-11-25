@@ -27,6 +27,10 @@ A multithreaded file-sharing system built with Python sockets (TCP). Clients con
 2. Start the server: `python server.py`
 3. In another terminal, start the client: `python client.py`
 
+## Tests
+
+Run `python -m unittest -v` in this folder. It takes about 20 seconds and needs nothing installed. [TESTING.md](TESTING.md) covers the 2 GB tests, the manual and security test plans, and the bugs found so far.
+
 ## Notes
 
 - Passwords and keys are never stored in this repository.
