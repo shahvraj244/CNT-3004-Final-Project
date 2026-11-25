@@ -56,7 +56,7 @@ def handle_client(connection, addr):
                 collector.record(
                     'command',
                     client=client_name,
-                    duration_ms=(time.perf_counter() - start) * 1000,
+                    duration_s=time.perf_counter() - start,
                     success=reply.startswith('OK '),
                     details=message.strip().split()[0] if message.strip() else '',
                 )

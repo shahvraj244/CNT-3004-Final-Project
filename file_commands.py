@@ -97,7 +97,7 @@ def transfer_timeout(connection):
 def _record_transfer(kind, client, name, size, start, success):
     '''records an upload/download/delete event for analysis.py'''
     collector.record(kind, client=client, size_bytes=size,
-                     duration_ms=(time.perf_counter() - start) * 1000,
+                     duration_s=time.perf_counter() - start,
                      success=success, details=name)
 
 
@@ -227,7 +227,7 @@ def do_delete(message, client=None):
             del registry['files'][name]  # the counter stays, so this number is never reused
             save_registry()
         collector.record('delete', client=client, size_bytes=size,
-                         duration_ms=(time.perf_counter() - start) * 1000,
+                         duration_s=time.perf_counter() - start,
                          success=True, details=name)
         return ok(f'{name} deleted.')
     finally:

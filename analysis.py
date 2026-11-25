@@ -28,6 +28,7 @@ bandwidth model gives a heuristic estimate. The API key is never written
 to the repository and is never hardcoded.
 """
 
+import csv
 import json
 import os
 import re
@@ -38,6 +39,7 @@ import time
 import urllib.request
 
 DEFAULT_STATS_FILE = 'network_stats.json'
+DEFAULT_CSV = 'network_stats.csv'
 MB = 10**6  # MB/s uses 10^6 bytes so rates are comparable to network specs
 
 
@@ -48,15 +50,32 @@ class Collector:
         self.stats_file = stats_file or os.environ.get('ANALYSIS_STATS_FILE', DEFAULT_STATS_FILE)
         self.events = []
         self._lock = threading.Lock()
+        self._active_clients = 0
 
-    def record(self, kind, client=None, size_bytes=0, duration_ms=0.0, success=True, details=''):
-        """Append one event and rewrite the stats file so nothing is lost."""
+    def record(self, kind, client=None, size_bytes=0, duration_s=0.0, success=True, details=''):
+        """Append one event and rewrite the stats file so nothing is lost.
+
+        Every event carries the operation (kind), the client/session
+        identifier, the file size, the duration in seconds (duration_s),
+        the throughput in MB/s for uploads/downloads (throughput_mb_s),
+        the number of active client sessions at the time of the event
+        (concurrency), and the success/failure flag.
+        """
+        if kind == 'connect':
+            self._active_clients += 1
+        elif kind == 'disconnect':
+            self._active_clients = max(0, self._active_clients - 1)
+        throughput = 0.0
+        if kind in ('upload', 'download') and duration_s > 0 and size_bytes > 0:
+            throughput = size_bytes / duration_s / MB
         event = {
             'timestamp': time.time(),
             'kind': kind,
             'client': client,
             'size_bytes': int(size_bytes),
-            'duration_ms': round(duration_ms, 3),
+            'duration_s': round(duration_s, 6),
+            'throughput_mb_s': round(throughput, 4),
+            'concurrency': self._active_clients,
             'success': bool(success),
             'details': str(details),
         }
@@ -94,13 +113,12 @@ collector = Collector()
 def _transfer_stats(events, kind):
     """Aggregate one transfer kind: counts, bytes, times, and MB/s rates."""
     es = [e for e in events if e['kind'] == kind]
-    rates = [e['size_bytes'] / (e['duration_ms'] / 1000) / MB
-             for e in es if e['duration_ms'] > 0]
+    rates = [e['throughput_mb_s'] for e in es if e['throughput_mb_s'] > 0]
     return {
         'count': len(es),
         'ok_count': sum(1 for e in es if e['success']),
         'bytes': sum(e['size_bytes'] for e in es),
-        'transfer_time_ms': _summary([e['duration_ms'] for e in es]),
+        'transfer_time_s': _summary([e['duration_s'] for e in es]),
         'rate_mb_s_avg': round(statistics.mean(rates), 3) if rates else 0.0,
         'rate_mb_s_max': round(max(rates), 3) if rates else 0.0,
     }
@@ -120,7 +138,7 @@ def _summary(values):
 
 def _metrics(events):
     """Aggregate raw events into the summary metric dict."""
-    response_ms = [e['duration_ms'] for e in events if e['kind'] == 'command']
+    response_s = [e['duration_s'] for e in events if e['kind'] == 'command']
     # third metric: peak concurrent clients from connect/disconnect events
     active = peak = 0
     for e in sorted((e for e in events if e['kind'] in ('connect', 'disconnect')),
@@ -131,7 +149,7 @@ def _metrics(events):
         'events_total': len(events),
         'connects': sum(1 for e in events if e['kind'] == 'connect'),
         'disconnects': sum(1 for e in events if e['kind'] == 'disconnect'),
-        'commands': _summary(response_ms),
+        'commands': _summary(response_s),
         'errors': sum(1 for e in events if not e['success']),
         'uploads': _transfer_stats(events, 'upload'),
         'downloads': _transfer_stats(events, 'download'),
@@ -157,15 +175,30 @@ def print_summary(stats_file=None):
     print(f'  events total: {m["events_total"]}')
     print(f'  connects: {m["connects"]}  disconnects: {m["disconnects"]}')
     print(f'  commands handled: {m["commands"]["count"]}'
-          f'  avg response: {m["commands"]["avg"]:.3f} ms  max: {m["commands"]["max"]:.3f} ms')
+          f'  avg response: {m["commands"]["avg"]:.3f} s  max: {m["commands"]["max"]:.3f} s')
     for kind in ('uploads', 'downloads'):
         t = m[kind]
         print(f'  {kind}: {t["count"]}  ok: {t["ok_count"]}  bytes: {t["bytes"]}'
               f'  rate avg: {t["rate_mb_s_avg"]:.3f} MB/s  max: {t["rate_mb_s_max"]:.3f} MB/s'
-              f'  transfer avg: {t["transfer_time_ms"]["avg"]:.3f} ms')
+              f'  transfer avg: {t["transfer_time_s"]["avg"]:.3f} s')
     print(f'  deletes: {m["deletes"]}  errors: {m["errors"]}')
     print(f'  peak concurrent clients: {m["peak_concurrent_clients"]}')
     print(f'  bytes moved (upload+download): {m["bytes_moved_mb"]} MB')
+
+
+def export_csv(filename=DEFAULT_CSV, events=None):
+    """Write all events to a CSV file; returns the path used."""
+    if events is None:
+        events = collector.load()
+    columns = ['timestamp', 'kind', 'client', 'size_bytes', 'duration_s',
+               'throughput_mb_s', 'concurrency', 'success', 'details']
+    with open(filename, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        for e in events:
+            writer.writerow({k: e.get(k, '') for k in columns})
+    print(f'CSV results written to {filename} ({len(events)} events)')
+    return filename
 
 
 class TransferTimePredictor:
@@ -234,6 +267,10 @@ class TransferTimePredictor:
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == '--csv':
+        filename = argv[1] if len(argv) > 1 else DEFAULT_CSV
+        export_csv(filename)
+        return 0
     if argv and argv[0] in ('--predict', 'predict'):
         if len(argv) < 4:
             print('usage: analysis.py predict <size_bytes> <protocol> <concurrency>')
