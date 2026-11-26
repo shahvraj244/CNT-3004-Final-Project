@@ -154,6 +154,8 @@ def do_upload(message, connection, client=None):
             if answer not in ('yes', 'y'):
                 _record_transfer('upload', client, name, size, start, success=False)
                 return err('Upload cancelled.')
+        # restart the timer so it covers only the bytes, not the handshake above
+        start = time.perf_counter()
         send_msg(connection, 'READY')  #tells the client to start sending the file bytes
         #save to a temp file first so a failed upload never destroys the old file
         with transfer_timeout(connection):
@@ -193,6 +195,7 @@ def do_download(message, connection, client=None):
         if answer != 'GO':
             _record_transfer('download', client, name, size, start, success=False)
             return err('Download cancelled.')
+        start = time.perf_counter()  # timer covers only the bytes sent to the client
         with open(real, 'rb') as f, transfer_timeout(connection):
             while True:
                 chunk = f.read(CHUNK_SIZE)
