@@ -22,10 +22,16 @@ Events are kept in memory and written to ``network_stats.json``
 data survives restarts and can be reviewed offline or fed into the
 project report.
 
-Extra credit: ``predict`` uses an LLM (OpenAI-compatible chat API) when the
-``ANALYSIS_LLM_API_KEY`` environment variable is set; without it, a simple
-bandwidth model gives a heuristic estimate. The API key is never written
-to the repository and is never hardcoded.
+Extra credit: ``predict`` asks an LLM (any OpenAI-compatible chat API) to
+estimate transfer time from file size, protocol and concurrency. The key is
+read from the environment only - never hardcoded or committed. Providers are
+auto-detected in this order: ``ANALYSIS_LLM_API_KEY`` (generic, optionally
+with ``ANALYSIS_LLM_API_BASE``/``ANALYSIS_LLM_MODEL``), ``GEMINI_API_KEY``
+(or ``GOOGLE_API_KEY``), ``DEEPSEEK_API_KEY``, then ``OPENAI_API_KEY``.
+Without any key, or if the API call fails, a simple bandwidth model gives a
+fallback estimate so the menu option always answers. ``compare`` shows the
+AI prediction next to the measured transfer data collected from real
+transfers (the extra-credit comparison the brief asks for).
 """
 
 import csv
@@ -36,6 +42,7 @@ import statistics
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 DEFAULT_STATS_FILE = 'network_stats.json'
@@ -205,10 +212,10 @@ class TransferTimePredictor:
     """Predict transfer time in seconds: LLM if configured, else a heuristic.
 
     Inputs: file size in bytes, protocol name ('tcp'/'udp'), concurrency
-    (number of parallel transfers). The LLM path needs
-    ``ANALYSIS_LLM_API_KEY`` (an OpenAI-compatible key); without it or on
-    any failure, a simple bandwidth model is used so the extra credit menu
-    option still returns an estimate.
+    (number of parallel transfers). The LLM path needs an API key in the
+    environment (see the module docstring for the provider order); without
+    one, or on any failure, a simple bandwidth model is used so the extra
+    credit menu option still returns an estimate.
     """
 
     DEFAULT_BANDWIDTH_MB_S = 100.0
@@ -216,10 +223,45 @@ class TransferTimePredictor:
     CONCURRENCY_FACTOR = 0.15
     PROTOCOL_BANDWIDTH = {'tcp': 100.0, 'udp': 120.0}
 
-    def __init__(self, api_base=None, timeout=10):
-        self.api_base = (api_base or os.environ.get('ANALYSIS_LLM_API_BASE')
-                         or 'https://api.openai.com/v1').rstrip('/')
+    # provider presets: (env var for the key, OpenAI-compatible base, model)
+    PROVIDERS = (
+        ('gemini', 'GEMINI_API_KEY',
+         'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-3.1-flash-lite'),
+        ('gemini', 'GOOGLE_API_KEY',
+         'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-3.1-flash-lite'),
+        ('deepseek', 'DEEPSEEK_API_KEY', 'https://api.deepseek.com/v1', 'deepseek-chat'),
+        ('openai', 'OPENAI_API_KEY', 'https://api.openai.com/v1', 'gpt-4o-mini'),
+    )
+    # Google retires model names and overloads popular ones, so try others
+    # when a Gemini model is missing (404) or busy (503).
+    GEMINI_FALLBACK_MODELS = ('gemini-3.8-flash', 'gemini-3.5-flash',
+                              'gemini-3.1-flash-lite', 'gemini-flash-latest')
+
+    def __init__(self, api_base=None, timeout=30):
         self.timeout = timeout
+        self.provider, self.api_key, self.api_base, self.model = self._resolve_config(api_base)
+        self.last_source = 'heuristic'  # what the last predict() call actually used
+        self.last_error = None
+
+    @staticmethod
+    def _resolve_config(api_base=None):
+        """Pick the first configured provider; keys stay in the environment."""
+        key = os.environ.get('ANALYSIS_LLM_API_KEY')
+        if key:
+            base = api_base or os.environ.get('ANALYSIS_LLM_API_BASE') or 'https://api.openai.com/v1'
+            model = os.environ.get('ANALYSIS_LLM_MODEL', 'gpt-4o-mini')
+            return 'custom', key, base.rstrip('/'), model
+        for name, env_var, base, model in TransferTimePredictor.PROVIDERS:
+            key = os.environ.get(env_var)
+            if key:
+                if api_base:
+                    base = api_base
+                return name, key, base.rstrip('/'), os.environ.get('ANALYSIS_LLM_MODEL', model)
+        return 'none', None, None, None
+
+    def configured(self):
+        """True when an LLM provider key is available."""
+        return bool(self.api_key)
 
     def heuristic(self, size_bytes, protocol='tcp', concurrency=1):
         """Simple model: transfer time = size/bandwidth + latency."""
@@ -229,25 +271,72 @@ class TransferTimePredictor:
 
     def predict(self, size_bytes, protocol='tcp', concurrency=1):
         """Best estimate of transfer time in seconds."""
+        self.last_source = 'heuristic'
+        self.last_error = None
         try:
             seconds = self._predict_llm(size_bytes, protocol, concurrency)
             if seconds is not None and seconds > 0:
+                self.last_source = 'llm'
                 return seconds
         except Exception as e:  # any LLM failure falls back to the heuristic
+            self.last_error = str(e)
             print(f'[!] LLM prediction failed, using heuristic: {e}', file=sys.stderr)
         return self.heuristic(size_bytes, protocol, concurrency)
 
     def _predict_llm(self, size_bytes, protocol, concurrency):
-        api_key = os.environ.get('ANALYSIS_LLM_API_KEY')
-        if not api_key:
+        if not self.api_key:
             return None
+        bw = self.PROTOCOL_BANDWIDTH.get(protocol.lower(), self.DEFAULT_BANDWIDTH_MB_S)
         prompt = (
-            f'Estimate the transfer time in seconds for sending {size_bytes} bytes '
-            f'over a {protocol} connection with {concurrency} concurrent transfer(s). '
-            'Reply with a single number and nothing else.'
+            f'Estimate how many seconds it takes to transfer {size_bytes} bytes over a '
+            f'{protocol} connection when {concurrency} transfer(s) run at the same time. '
+            f'Assume typical cloud-server throughput of about {bw:.0f} MB/s for {protocol} '
+            f'(1 MB = 1000000 bytes) plus a small fixed latency. Answer with a decimal '
+            f'number of seconds greater than zero, for example 0.35. Reply with the number only.'
         )
+        models = [self.model]
+        if self.provider == 'gemini':
+            models += [m for m in self.GEMINI_FALLBACK_MODELS if m != self.model]
+        last_error = None
+        for model in models:
+            attempts = 2 if self.provider == 'gemini' else 1  # 503 spikes are brief
+            for attempt in range(attempts):
+                try:
+                    answer = self._chat(model, prompt)
+                except urllib.error.HTTPError as e:
+                    last_error = e
+                    if e.code == 503 and attempt + 1 < attempts:
+                        time.sleep(1)
+                        continue
+                    # 404 = retired name, 503 = busy; try the next model instead
+                    if e.code not in (404, 503):
+                        raise
+                    break
+                except (urllib.error.URLError, TimeoutError, OSError) as e:
+                    last_error = e  # network hiccup: try the next model
+                    break
+                if answer is not None and answer > 0:
+                    self.model = model  # report the model that actually answered
+                    return answer
+                break
+        # Every model was busy: wait out the spike and try the primary once more.
+        if isinstance(last_error, urllib.error.HTTPError) and last_error.code == 503:
+            time.sleep(2)
+            try:
+                answer = self._chat(models[0], prompt)
+            except (urllib.error.URLError, TimeoutError, OSError):
+                answer = None
+            if answer is not None and answer > 0:
+                self.model = models[0]
+                return answer
+        if last_error:
+            raise last_error
+        raise ValueError('LLM returned no usable number')
+
+    def _chat(self, model, prompt):
+        """POST one prompt to the chat API and return the number in the reply."""
         body = json.dumps({
-            'model': os.environ.get('ANALYSIS_LLM_MODEL', 'gpt-4o-mini'),
+            'model': model,
             'messages': [{'role': 'user', 'content': prompt}],
             'temperature': 0,
         }).encode()
@@ -255,7 +344,7 @@ class TransferTimePredictor:
             self.api_base + '/chat/completions',
             data=body,
             headers={'Content-Type': 'application/json',
-                     'Authorization': f'Bearer {api_key}'},
+                     'Authorization': f'Bearer {self.api_key}'},
             method='POST',
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -263,6 +352,58 @@ class TransferTimePredictor:
         content = data['choices'][0]['message']['content']
         match = re.search(r'[-+]?\d+(?:\.\d+)?', content)
         return float(match.group()) if match else None
+
+    def compare(self, size_bytes, protocol='tcp', concurrency=1, events=None):
+        """Prediction vs fallback vs measured data for the same transfer.
+
+        Measured time is extrapolated from the average throughput of real
+        upload/download events already recorded in the stats file.
+        """
+        if events is None:
+            events = collector.load()
+        predicted = self.predict(size_bytes, protocol, concurrency)
+        transfers = [e for e in events
+                     if e['kind'] in ('upload', 'download')
+                     and e['success'] and e['throughput_mb_s'] > 0]
+        rates = [e['throughput_mb_s'] for e in transfers]
+        measured_rate = statistics.mean(rates) if rates else 0.0
+        measured = (size_bytes / (measured_rate * MB) + self.BASE_LATENCY_S
+                    if measured_rate else None)
+        return {
+            'predicted_s': predicted,
+            'source': self.last_source,
+            'provider': self.provider,
+            'model': self.model,
+            'error': self.last_error,
+            'heuristic_s': self.heuristic(size_bytes, protocol, concurrency),
+            'measured_s': measured,
+            'measured_rate_mb_s': round(measured_rate, 4),
+            'measured_samples': len(rates),
+            'measured_bytes': sum(e['size_bytes'] for e in transfers),
+        }
+
+
+def format_comparison(result):
+    """Return the prediction-vs-measured report as printable lines."""
+    source = 'LLM' if result['source'] == 'llm' else 'heuristic fallback (no LLM available)'
+    if result['source'] == 'llm':
+        source += f' via {result["provider"]} ({result["model"]})'
+    lines = [f'  AI prediction   : {result["predicted_s"]:.4f} s  [{source}]']
+    lines.append(f'  Fallback model  : {result["heuristic_s"]:.4f} s')
+    if result['measured_s'] is None:
+        lines.append('  Measured data   : no completed transfers recorded yet')
+    else:
+        lines.append(f'  Measured data   : {result["measured_s"]:.4f} s'
+                     f'  (avg throughput {result["measured_rate_mb_s"]} MB/s'
+                     f' from {result["measured_samples"]} transfer(s))')
+        diff = result['measured_s'] - result['predicted_s']
+        pct = diff / result['measured_s'] * 100 if result['measured_s'] else 0.0
+        lines.append(f'  Difference      : {diff:+.4f} s ({pct:+.1f}% of measured)')
+        if result['measured_bytes'] < 10 * MB:
+            lines.append(f'  Note            : measured from only '
+                         f'{result["measured_bytes"] / MB:.4f} MB of real transfers, so '
+                         f'extrapolating to larger files is rough')
+    return lines
 
 
 def main(argv=None):
@@ -276,9 +417,11 @@ def main(argv=None):
             print('usage: analysis.py predict <size_bytes> <protocol> <concurrency>')
             return 1
         size, protocol, concurrency = int(argv[1]), argv[2], int(argv[3])
-        seconds = TransferTimePredictor().predict(size, protocol, concurrency)
-        print(f'{seconds:.3f} s for {size} bytes over {protocol} '
-              f'with {concurrency} concurrent transfer(s)')
+        result = TransferTimePredictor().compare(size, protocol, concurrency)
+        print(f'Transfer time for {size} bytes over {protocol} '
+              f'with {concurrency} concurrent transfer(s):')
+        for line in format_comparison(result):
+            print(line)
         return 0
     print_summary()
     return 0

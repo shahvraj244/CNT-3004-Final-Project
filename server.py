@@ -5,10 +5,13 @@
 #so many clients can talk to the server at the same time. 
 #The server will listen for incoming connections on a specified
 #port and create a new thread for each client that connects.
+import os
 import socket
+import sys
 import threading
 import time
-from analysis import collector
+from analysis import (TransferTimePredictor, collector, format_comparison,
+                      print_summary)
 from file_commands import handle_command
 from protocol import ProtocolError, err, recv_msg, send_msg
 
@@ -73,7 +76,76 @@ def handle_client(connection, addr):
             print(f'[*] Client {addr[1]} disconnected (clients connected: {len(clients)})')
         collector.record('disconnect', client=client_name)
 
+MENU = """
+=========================================================
+ Extra credit: analysis menu
+   1) Predict transfer time (AI prediction vs measured)
+   2) Show collected statistics summary
+   0) Quit server
+========================================================="""
+
+
+def _ask(prompt, default, cast=str):
+    """Read one value from the console, falling back to a default."""
+    raw = input(f'{prompt} [{default}]: ').strip()
+    return cast(raw) if raw else default
+
+
+def analysis_menu():
+    """Console menu: LLM transfer-time prediction and stats review.
+
+    Runs in its own daemon thread so the server keeps accepting clients
+    while the operator uses the menu.
+    """
+    predictor = TransferTimePredictor()
+    if predictor.configured():
+        print(f'[*] Analysis menu: LLM provider ready ({predictor.provider}, '
+              f'model {predictor.model})')
+    else:
+        print('[*] Analysis menu: no LLM key found, predictions use the '
+              'built-in bandwidth model')
+    while True:
+        print(MENU)
+        try:
+            choice = input('analysis> ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print('\n[*] Analysis menu closed.')
+            return
+        if choice == '1':
+            try:
+                size = _ask('file size in bytes', 1048576, int)
+                if size <= 0:
+                    print('[!] file size must be positive')
+                    continue
+                protocol = _ask('protocol tcp/udp', 'tcp').lower()
+                concurrency = _ask('concurrent transfers', 1, int)
+                if concurrency < 1:
+                    print('[!] concurrency must be at least 1')
+                    continue
+            except ValueError:
+                print('[!] please enter whole numbers for size and concurrency')
+                continue
+            print(f'[*] Asking the LLM for {size} bytes over {protocol} '
+                  f'with {concurrency} concurrent transfer(s)...')
+            result = predictor.compare(size, protocol, concurrency)
+            print(f'Transfer time for {size} bytes over {protocol}:')
+            for line in format_comparison(result):
+                print(line)
+            if result['error']:
+                print(f'  LLM error       : {result["error"]}')
+        elif choice == '2':
+            print_summary()
+        elif choice == '0':
+            print('[*] Shutting down server.')
+            sys.stdout.flush()
+            os._exit(0)
+        else:
+            print('[!] unknown choice; use 1, 2 or 0')
+
+
 def main():
+    # menu thread reads the console while the accept loop below keeps serving
+    threading.Thread(target=analysis_menu, name='analysis-menu', daemon=True).start()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_tcp:
         #lets you restart the server right away without an address in use error
         server_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -81,12 +153,15 @@ def main():
         server_tcp.listen(6)
         print(f'[*] Server listening on {host}:{port}')
         #wait for client connections forever
-        while True:
-            #accept() pauses here until a client connects
-            connection, addr = server_tcp.accept()
-            # hand the client to a new thread, then go straight back to accept()
-            thread = threading.Thread(target=handle_client, args=(connection, addr), daemon=True)
-            thread.start()
+        try:
+            while True:
+                #accept() pauses here until a client connects
+                connection, addr = server_tcp.accept()
+                # hand the client to a new thread, then go straight back to accept()
+                thread = threading.Thread(target=handle_client, args=(connection, addr), daemon=True)
+                thread.start()
+        except KeyboardInterrupt:
+            print('\n[*] Server stopped.')
  
  
 if __name__ == '__main__':
