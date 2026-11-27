@@ -14,6 +14,8 @@ test_files/
 *.part
 server_registry.json*
 users.json
+network_stats.json
+network_stats.json.tmp
 transfer_stats.csv
 server_metrics.csv
 
