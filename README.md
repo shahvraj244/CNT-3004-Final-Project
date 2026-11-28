@@ -27,6 +27,42 @@ A multithreaded file-sharing system built with Python sockets (TCP). Clients con
 2. Start the server: `python server.py`
 3. In another terminal, start the client: `python client.py`
 
+### Certificates for local testing
+
+Use a private CA to sign the server certificate. The local server certificate
+needs `DNS:localhost` and `IP:127.0.0.1` in its Subject Alternative Names,
+with `CA:FALSE` and extended key usage `serverAuth`.
+
+In a new Codespace, run these OpenSSL commands from the project directory to
+create the files under the Git-ignored `secrets/` directory.
+
+```bash
+(
+  umask 077
+  mkdir -p secrets
+  cd secrets || exit
+  openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 1825 \
+    -subj '/CN=CNT-3004 Development CA' -keyout ca.key -out ca.crt \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -addext 'subjectKeyIdentifier=hash' &&
+  openssl req -new -newkey rsa:3072 -nodes -sha256 -subj '/CN=localhost' \
+    -keyout server.key -out server.csr &&
+  openssl x509 -req -sha256 -days 365 -in server.csr -CA ca.crt -CAkey ca.key \
+    -CAcreateserial -out server.crt -extfile /dev/stdin <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,IP:127.0.0.1
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+EOF
+)
+```
+
+Distribute `ca.crt` to each client. Keep `ca.key` with the certificate
+manager and place `server.crt` and `server.key` on the server.
+
 ### Using the client
 
 The client uses Python's standard library and the shared `protocol.py` module.
