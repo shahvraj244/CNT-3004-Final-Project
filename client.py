@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
 """Interactive file-sharing client. Text uses protocol.py; files use raw bytes.
 
-Run python3 client.py, then type help. Connection setup is isolated in connect()
-so TLS and authentication can be integrated with the server in the next stage.
+Run python3 client.py, then type help. Connections use verified TLS.
 """
 
 import os
 from pathlib import Path, PurePosixPath
 import shlex
 import socket
+import ssl
 import tempfile
 import time
 from contextlib import contextmanager
+from getpass import getpass
 
-from protocol import ProtocolError, recv_msg, send_msg
+from protocol import ProtocolError, recv_msg, send_msg, valid_username
 
 CHUNK_SIZE = 65536
 CONNECT_TIMEOUT = 10
 IO_TIMEOUT = 30  # per blocking socket operation, not the total transfer duration
 
 HELP = """Commands:
-  connect <server IP> <port>
+  connect <server host or IP> <port>
   upload <local file> [--remote <server path>]
   download <server path> [--output <local file>]
   delete <server path>
@@ -33,7 +34,8 @@ HELP = """Commands:
 Quote paths containing spaces, for example upload "my notes.txt".
 Uploads use the local basename by default; downloads go into downloads/.
 Existing files require confirmation. Create server folders before uploading.
-This version uses the existing plain TCP server; TLS/login are the next stage.
+Set CNT_TLS_CA to the CA certificate path before connecting.
+Connect prompts for your username and password after verifying the server.
 """
 
 
@@ -53,15 +55,34 @@ class FileClient:
     def _confirm(prompt):
         return input(prompt + ' [y/N]: ').strip().lower() in ('y', 'yes')
 
-    def connect(self, host, port):
+    def connect(self, host, port, *, username=None, password=None):
         if self.sock is not None:
             raise ValueError('Already connected. Use disconnect first.')
         if not 1 <= port <= 65535:
             raise ValueError('Port must be between 1 and 65535.')
+
+        ca_path = os.environ.get('CNT_TLS_CA')
+        if not ca_path:
+            raise ValueError('Set CNT_TLS_CA to the trusted CA certificate path.')
+        tls_context = ssl.create_default_context(cafile=ca_path)
+        tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+
         sock = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
         try:
-            sock.settimeout(IO_TIMEOUT)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            sock = tls_context.wrap_socket(sock, server_hostname=host)
+            sock.settimeout(IO_TIMEOUT)
+            if username is None:
+                username = input('Username: ').strip()
+            if not valid_username(username):
+                raise ValueError('Use 1 to 64 non-whitespace characters for the username.')
+            if password is None:
+                password = getpass('Password: ')
+            send_msg(sock, f'login {username} {password}')
+            reply = recv_msg(sock)
+            if reply is None:
+                raise ConnectionError('Server closed the connection during login.')
+            self._final(reply)
         except BaseException:
             sock.close()
             raise
@@ -76,7 +97,7 @@ class FileClient:
     @contextmanager
     def _session(self):
         if self.sock is None:
-            raise ValueError('Connect first: connect <server IP> <port>')
+            raise ValueError('Connect first: connect <server host or IP> <port>')
         try:
             yield
         except ServerError:
@@ -253,7 +274,7 @@ def main():
                     print(HELP)
                 elif command == 'connect':
                     if len(args) != 2:
-                        raise ValueError('Usage: connect <server IP> <port>')
+                        raise ValueError('Usage: connect <server host or IP> <port>')
                     client.connect(args[0], int(args[1]))
                 elif command == 'disconnect' and not args:
                     client.disconnect()

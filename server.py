@@ -7,17 +7,23 @@
 #port and create a new thread for each client that connects.
 import os
 import socket
+import sqlite3
 import sys
 import threading
 import time
+import ssl
 from analysis import (TransferTimePredictor, collector, format_comparison,
                       print_summary)
+from auth import load_users, users_db_path, verify_password
 from file_commands import handle_command
-from protocol import ProtocolError, err, recv_msg, send_msg
+from protocol import ProtocolError, err, ok, recv_msg, send_msg
 
 # 0.0.0.0 basically mean it will listen on all available interfaces.
 host = '0.0.0.0'
 port = 3300
+TLS_HANDSHAKE_TIMEOUT = 10  # seconds to complete the TLS handshake
+LOGIN_TIMEOUT = 30  # seconds of inactivity while awaiting login
+MAX_LOGIN_ATTEMPTS = 3
 IDLE_TIMEOUT = 300  # seconds a client may stay silent between commands
 
 
@@ -27,7 +33,7 @@ clients = {}
 clients_lock = threading.Lock()
  
  
-def handle_client(connection, addr):
+def handle_client(connection, addr, username):
     """Runs independently: talks to one client until they disconnect."""
     connection.settimeout(IDLE_TIMEOUT) #silent clients will be disconnected after 5 min
     connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -35,7 +41,7 @@ def handle_client(connection, addr):
     collector.record('connect', client=client_name)
     with clients_lock:
         clients[addr] = connection
-        print(f'[*] Established connection from IP {addr[0]} port: {addr[1]} '
+        print(f'[*] User {username!r} connected from {client_name} '
               f'(clients connected: {len(clients)})')
     try:
         with connection:
@@ -43,7 +49,11 @@ def handle_client(connection, addr):
                 message = recv_msg(connection)#wait for one mesg to be rec from this person
                 if message is None:#person is gone
                     break
-                print('[*] Data received from {}: {}'.format(addr[1], message))
+                parts = message.split(None, 1)
+                command = parts[0] if parts else ''
+                if command.lower() == 'login':
+                    send_msg(connection, err('Already logged in.'))
+                    continue
                 start = time.perf_counter()
                 try:
                     # connection is passed so upload/download can send and receive file bytes
@@ -61,7 +71,7 @@ def handle_client(connection, addr):
                     client=client_name,
                     duration_s=time.perf_counter() - start,
                     success=reply.startswith('OK '),
-                    details=message.strip().split()[0] if message.strip() else '',
+                    details=command,
                 )
                 send_msg(connection, reply)
     except ProtocolError as e:
@@ -75,6 +85,50 @@ def handle_client(connection, addr):
             clients.pop(addr, None)
             print(f'[*] Client {addr[1]} disconnected (clients connected: {len(clients)})')
         collector.record('disconnect', client=client_name)
+
+
+def authenticate_client(connection, users):
+    connection.settimeout(LOGIN_TIMEOUT)
+    for _ in range(MAX_LOGIN_ATTEMPTS):
+        message = recv_msg(connection)
+        if message is None:
+            return None
+        command, _, credentials = message.partition(' ')
+        if command != 'login':
+            send_msg(connection, err('Login required.'))
+            continue
+        username, separator, password = credentials.partition(' ')
+        if separator and verify_password(users, username, password):
+            send_msg(connection, ok('Logged in.'))
+            return username
+        send_msg(connection, err('Invalid username or password.'))
+    return None
+
+
+def handle_tls_client(connection, addr, tls_context, users):
+    """Complete the TLS handshake and login in the client worker."""
+    with connection:
+        try:
+            connection.settimeout(TLS_HANDSHAKE_TIMEOUT)
+            secure_connection = tls_context.wrap_socket(
+                connection,
+                server_side=True,
+            )
+        except socket.timeout:
+            print(f'[!] TLS handshake timed out for {addr[0]}:{addr[1]}')
+            return
+        except OSError as e:
+            print(f'[!] TLS handshake failed for {addr[0]}:{addr[1]}: {e}')
+            return
+
+        with secure_connection:
+            try:
+                username = authenticate_client(secure_connection, users)
+            except (OSError, ProtocolError):
+                return
+            if username is not None:
+                handle_client(secure_connection, addr, username)
+
 
 MENU = """
 =========================================================
@@ -144,6 +198,23 @@ def analysis_menu():
 
 
 def main():
+    server_cert_path = os.environ.get('CNT_TLS_CERT')
+    server_key_path = os.environ.get('CNT_TLS_KEY')
+    if not server_cert_path or not server_key_path:
+        raise SystemExit('Set CNT_TLS_CERT and CNT_TLS_KEY to the server certificate and key paths.')
+
+    tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls_context.load_cert_chain(
+        certfile=server_cert_path,
+        keyfile=server_key_path,
+    )
+
+    try:
+        users = load_users(users_db_path())
+    except (OSError, sqlite3.Error, ValueError) as error:
+        raise SystemExit(f'Cannot load users. Run python auth.py <username> to add a user. ({error})') from None
+
     # menu thread reads the console while the accept loop below keeps serving
     threading.Thread(target=analysis_menu, name='analysis-menu', daemon=True).start()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_tcp:
@@ -151,14 +222,18 @@ def main():
         server_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server_tcp.bind((host, port))
         server_tcp.listen(6)
-        print(f'[*] Server listening on {host}:{port}')
+        print(f'[*] Server listening on {host}:{server_tcp.getsockname()[1]}')
         #wait for client connections forever
         try:
             while True:
                 #accept() pauses here until a client connects
                 connection, addr = server_tcp.accept()
                 # hand the client to a new thread, then go straight back to accept()
-                thread = threading.Thread(target=handle_client, args=(connection, addr), daemon=True)
+                thread = threading.Thread(
+                    target=handle_tls_client,
+                    args=(connection, addr, tls_context, users),
+                    daemon=True,
+                )
                 thread.start()
         except KeyboardInterrupt:
             print('\n[*] Server stopped.')

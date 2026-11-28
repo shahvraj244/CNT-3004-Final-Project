@@ -17,6 +17,11 @@ class ProtocolError(Exception):
     '''the other side sent something that breaks the message format'''
 
 
+def valid_username(username):
+    return 1 <= len(username) <= 64 and all(char.isprintable() and not char.isspace()
+                                             for char in username)
+
+
 def ok(text):
     '''builds a success reply'''
     return f'OK {text}'
