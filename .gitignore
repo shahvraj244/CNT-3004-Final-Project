@@ -1,15 +1,31 @@
-__pycache__/
-venv/
+# Course handout and Word lock files
+Cloud Server Network Analysis Project.docx
+~$*
+
+# Secrets: never commit passwords, keys or certificates
+secrets/
 .env
-*.pem
 *.key
+
+# Runtime data and large test files
+server_storage/
+stats/
+test_files/
+*.part
+server_registry.json*
+users.json
+network_stats.json
+network_stats.json.tmp
+transfer_stats.csv
+server_metrics.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# files
+*.pem
 *.mp4
 *.wav
 *.mp3
-test_files/
-server_storage/
-server_registry.json*
-users.json
-transfer_stats.csv
-server_metrics.csv
-downloads/

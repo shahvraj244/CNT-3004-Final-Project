@@ -87,16 +87,30 @@ C: help
 
 File names can contain spaces. Paths inside the server storage use forward slashes, for example `photos/cat.png`. Subfolder names can't contain spaces.
 
-## Login and encryption (coming next)
+## TLS and login
 
-**This section isn't live yet.** Until it lands, the server accepts plain TCP connections with no login. It will be the only change to how a client connects.
+All messages and file bytes travel over TLS 1.2 or later. The server loads its
+certificate and key from `CNT_TLS_CERT` and `CNT_TLS_KEY`. The client trusts
+the CA in `CNT_TLS_CA` and verifies the server certificate against the
+hostname or IP used to connect before sending credentials.
 
-- The connection will be wrapped in TLS right after it opens. `send_msg` and `recv_msg` work the same on a TLS socket, so keep the socket setup in one place in `client.py`. The exact code will be added here.
-- Login will be the first message on the connection. No other command will work until it succeeds:
+Each server worker allows 10 seconds for the handshake. A failed or stalled
+handshake closes that connection before the server reads a protocol message.
+There is no plaintext fallback or framed `ERR` reply for a TLS failure. The
+listener continues accepting connections while workers handle handshakes.
+See the README for certificate setup and connection errors.
+
+The first application message is a login request. The server begins accepting
+file commands only after checking the password and sending an `OK` reply.
 
 ```text
 C: login <username> <password>
 S: OK <text>                  or ERR <reason>
 ```
 
-After 3 failed attempts the server closes the connection. Read the password with `getpass`, and never print or log it.
+Usernames are case-sensitive and contain 1 to 64 printable characters without
+whitespace. The password is the rest of the message after the separator
+following the username and can contain spaces. The server replies
+`ERR Login required.` to commands sent before login and closes after three
+rejections. The bundled client closes the session on any login error and
+prompts for credentials again on the next `connect`.
