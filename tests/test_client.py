@@ -80,6 +80,7 @@ server.main()
         env = dict(os.environ, PYTHONPATH=str(ROOT),
                    CNT_TLS_CERT='server.crt', CNT_TLS_KEY='server.key',
                    CNT_USERS_DB=str(users_db),
+                   CNT_DATA_DIR=cls.runtime.name,
                    ANALYSIS_STATS_FILE=str(Path(cls.runtime.name) / 'stats.json'))
         cls.log = tempfile.TemporaryFile(mode='w+')
         cls.process = subprocess.Popen(

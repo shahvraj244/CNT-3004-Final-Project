@@ -177,6 +177,10 @@ PowerShell example:
 
 The prediction can also be run without the server: `python analysis.py predict <bytes> <tcp|udp> <concurrency>`.
 
+## Tests
+
+Run `python -m unittest -v` in this folder to run every test, both the server tests and the client tests described above. It takes about a minute and needs the `openssl` command (on Windows it comes with Git). [TESTING.md](TESTING.md) covers the 2 GB tests, the manual and security test plans, and the bugs found so far.
+
 ## Notes
 
 - Passwords and keys are never stored in this repository.

@@ -18,11 +18,13 @@ network_stats.json
 network_stats.json.tmp
 transfer_stats.csv
 server_metrics.csv
+downloads/
 
 # Python
 __pycache__/
 *.pyc
 .venv/
+venv/
 
 # files
 *.pem

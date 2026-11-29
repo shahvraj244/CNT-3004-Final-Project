@@ -11,11 +11,25 @@ from contextlib import contextmanager
 from analysis import collector
 from protocol import err, ok, recv_msg, send_msg
 
-STORAGE = 'server_storage'
-REGISTRY_FILE = 'server_registry.json'  # remembers original name -> stored ID, survives restarts
+#everything the server stores lives next to this file, not in whatever folder the server
+#was started from. CNT_DATA_DIR can point it somewhere else (the tests use a temp folder)
+DATA_DIR = os.path.abspath(os.environ.get('CNT_DATA_DIR', os.path.dirname(os.path.abspath(__file__))))
+STORAGE = os.path.join(DATA_DIR, 'server_storage')
+REGISTRY_FILE = os.path.join(DATA_DIR, 'server_registry.json')  # remembers original name -> stored ID, survives restarts
 CHUNK_SIZE = 65536  #size for a file for upload and download
 TRANSFER_TIMEOUT = 30  # seconds of silence allowed while file bytes are moving
+MIN_FREE_SPACE = 100 * 1024 * 1024  #an upload must leave at least 100 MB free, so it can't fill the server's disk
 os.makedirs(STORAGE, exist_ok=True) #creates the storage directory if it doesn't exist
+
+
+def remove_partial_uploads():
+    '''deletes .part files left behind if the server stopped in the middle of an upload'''
+    for root, _, files in os.walk(STORAGE):
+        for f in files:
+            if f.endswith('.part'):
+                os.remove(os.path.join(root, f))
+
+remove_partial_uploads()  #safe at startup: no upload can be running yet
 
 #types of file extensions that are supported by the server, any other file type will be rejected
 TYPES = {
@@ -142,7 +156,7 @@ def do_upload(message, connection, client=None):
     prefix = TYPES.get(os.path.splitext(name)[1].lower())  #type of files audio, video, or text
     if prefix is None:
         return err('Only text, audio and video files are supported.')
-    if size > shutil.disk_usage(STORAGE).free:  # refuse before any bytes are sent
+    if size + MIN_FREE_SPACE > shutil.disk_usage(STORAGE).free:  # refuse before any bytes are sent
         return err('Not enough free space on the server.')
     if not claim(path):
         return err(f'{name} is being used right now. Try again in a moment.')
@@ -293,6 +307,8 @@ def handle_command(message, connection, client=None): #function to check what cl
             return err(f'Folder {name} already exists.')
         except FileNotFoundError:
             return err(f'Folder {name} does not exist.')
+        except NotADirectoryError:
+            return err(f'{name} is not a folder.')
         except OSError:
             return err(f'Folder {name} is not empty, so it was not deleted.')
 

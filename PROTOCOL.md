@@ -87,6 +87,22 @@ C: help
 
 File names can contain spaces. Paths inside the server storage use forward slashes, for example `photos/cat.png`. Subfolder names can't contain spaces.
 
+## When things go wrong
+
+What the client should expect, and show the user:
+
+- **Files in use.** Several clients can download the same file at once. Uploading or deleting a file while anyone is uploading or downloading it gets `ERR <name> is being used right now...`, and the user can try again later.
+- **Not enough space.** An upload that wouldn't fit gets `ERR Not enough free space on the server.` instead of `READY`, so no file bytes are sent. The server always keeps 100 MB of its disk free.
+- **File types.** Only the extensions listed in `TYPES` in `file_commands.py` are accepted. Anything else gets `ERR Only text, audio and video files are supported.`
+- **Time limits.** The server closes the connection when the client goes quiet for too long:
+  - 10 seconds to finish the TLS handshake
+  - 30 seconds for each login message
+  - 5 minutes between commands, which also covers answering `EXISTS` or `SIZE`
+  - 30 seconds without any data while file bytes are moving
+
+  When the next send or receive fails because of this, tell the user they were disconnected and let them reconnect.
+- **Transfers that break halfway.** Once raw file bytes have started moving, the server can't send an `ERR` in the middle, because the client couldn't tell it apart from file data. So it closes the connection instead. The client sees a send that fails with a connection error, or a receive that returns no data before the promised size. Tell the user the transfer failed and let them reconnect. A failed upload never replaces the old copy of the file on the server.
+
 ## TLS and login
 
 All messages and file bytes travel over TLS 1.2 or later. The server loads its
