@@ -181,8 +181,8 @@ class BrokenTransfers(ServerTest):
 class BadMessages(ServerTest):
     '''Whatever one client sends, only its own connection is affected.'''
 
-    def assert_only_that_connection_closes(self, raw_bytes):
-        bad, good = self.connect(), self.connect()
+    def assert_only_that_connection_closes(self, raw_bytes, tls=True):
+        bad, good = self.connect(tls=tls, login=tls), self.connect()
         bad.sock.sendall(raw_bytes)
         self.assertTrue(bad.closed_by_server())
         self.assertTrue(good.command('help').startswith('OK'))
@@ -195,7 +195,8 @@ class BadMessages(ServerTest):
         self.assert_only_that_connection_closes(HEADER.pack(MAX_MESSAGE_SIZE + 1))
 
     def test_a_web_browser_connecting_by_mistake(self):
-        self.assert_only_that_connection_closes(b'GET / HTTP/1.1\r\nHost: example\r\n\r\n')
+        self.assert_only_that_connection_closes(b'GET / HTTP/1.1\r\nHost: example\r\n\r\n', tls=False)
+        self.assert_logged('TLS handshake failed')
 
     def test_client_closing_in_the_middle_of_a_message(self):
         bad, good = self.connect(), self.connect()

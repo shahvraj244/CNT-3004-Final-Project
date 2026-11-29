@@ -4,13 +4,15 @@ How we check that the file-sharing system works: automated tests for the server,
 
 ## Automated tests
 
-Run from the project folder. There's nothing to install, and you don't need to start `server.py`: the tests start their own server on a free port and keep its files in a temporary folder, so `server_storage/` and the stats file are never touched.
+Run from the project folder. You need Python and the `openssl` command. On Windows, `openssl` comes with Git, and the tests find it even when it isn't on your PATH.
+
+You don't need to start `server.py` or create certificates or accounts. The tests make a throwaway certificate and test account, start their own server on a free port, and keep its files in a temporary folder, so `server_storage/`, `secrets/` and the stats file are never touched.
 
 ```text
 python -m unittest -v
 ```
 
-A full run takes about 20 seconds. Run it before every pull request. If you change how the server behaves on purpose, update the matching test in the same pull request.
+`python -m unittest discover -s tests -v` runs the same tests. A full run takes about a minute, and half of that is `tests/test_client.py`. Run it before every pull request. If you change how the server behaves on purpose, update the matching test in the same pull request.
 
 | File | What it checks |
 |---|---|
@@ -19,9 +21,13 @@ A full run takes about 20 seconds. Run it before every pull request. If you chan
 | `tests/test_concurrency.py` | 3 clients downloading one file at once, 3 clients uploading at once, "in use" errors, unique IDs when 10 uploads run at once, the connection pool |
 | `tests/test_reliability.py` | Startup cleanup, a full disk, time limits, clients that stall or vanish, a disk error mid-upload, bad messages, the registry after a restart |
 | `tests/test_large_files.py` | 25 MB, 0.5 GB and 2 GB round trips, checking SHA-256 and the server's memory |
-| `tests/test_stats.py` | The events and metrics `analysis.py` records. These tests are skipped until `analysis.py` is on your branch |
+| `tests/test_stats.py` | The events and metrics `analysis.py` records, and that transfer times leave out time spent answering prompts |
+| `tests/test_security.py` | Login checks that `test_client.py` doesn't cover: the same reply for unknown users and wrong passwords, no passwords in the server log, logging in twice, clients that never log in |
+| `tests/test_client.py` (David) | `client.py` against a real server: every command, overwrite prompts, certificate and hostname checks, plain TCP refused, stalled handshakes, broken transfers |
 
 After every test, the suite also checks that the server let go of every file and connection, and that no client thread crashed.
+
+Logins normally hash the password 600,000 times, which takes about 0.2 seconds each. The server tests log in a few hundred times, so they use a cheaper hash while they run. `test_client.py` starts its own server, which always uses the real one.
 
 **The 0.5 GB and 2 GB tests** take about a minute and need 2.5 GB of free disk space, so they only run when asked:
 
@@ -36,13 +42,13 @@ To see what the server prints during the tests, set `CNT_TEST_LOG=1` in the same
 
 ### Latest results
 
-On 2026-11-24, on Windows over localhost: everything passed, with the known bugs B1 to B3 failing as expected.
+On 2026-11-29, on Windows over localhost with TLS: everything passed except B5 (Windows only), and the known bugs B1 and B3 failed as expected.
 
 | File | Upload | Download | Server memory | SHA-256 |
 |---|---|---|---|---|
-| 25 MB text | 250 MB/s | 548 MB/s | +4 MB | Matches |
-| 0.5 GB audio | 305 MB/s | 342 MB/s | +0 MB | Matches |
-| 2 GB video | 596 MB/s | 512 MB/s | +1 MB | Matches |
+| 25 MB text | 199 MB/s | 373 MB/s | +4 MB | Matches |
+| 0.5 GB audio | 398 MB/s | 349 MB/s | +0 MB | Matches |
+| 2 GB video | 374 MB/s | 513 MB/s | +0 MB | Matches |
 
 These speeds only show that the server code isn't a bottleneck. Real numbers come from the experiments on GCP.
 
@@ -60,7 +66,7 @@ To compare a file before and after a transfer, use `Get-FileHash movie.mp4` in P
 
 | ID | Steps | Expected | Actual | Pass |
 |---|---|---|---|---|
-| M1 | Start the server, then the client, and `connect <server IP> 3300` | The client says it is connected. The server prints "Established connection" | | |
+| M1 | Start the server, then the client, run `connect <server IP> 3300` and log in | The client says it is connected. The server prints that the user connected | | |
 | M2 | `connect` to a wrong port, or while the server is stopped | A clear error, and the client keeps running | | |
 | M3 | `help` | The list of commands | | |
 | M4 | `upload notes.txt` (a new file) | `notes.txt uploaded as txt00N.` | | |
@@ -84,7 +90,7 @@ To compare a file before and after a transfer, use `Get-FileHash movie.mp4` in P
 
 ## Security tests
 
-These can run once TLS and login are in. They cover the course rules: no password in clear text, and no keys or passwords in the code or on GitHub.
+These cover the course rules: no password in clear text, and no keys or passwords in the code or on GitHub. Several are already automated: S3, S4, S7 and S8 in `tests/test_client.py`, S5 and S6 in `tests/test_security.py`, and S11 in `tests/test_commands.py`. Still run them by hand on GCP for the report's screenshots, especially S1 and S2.
 
 | ID | Steps | Expected | Actual | Pass |
 |---|---|---|---|---|
@@ -119,7 +125,7 @@ Copy this for each new bug, and link the fixing commit in **Status** once it's f
 
 ### B1: A folder named like the next ID breaks uploads of that type
 
-- **Found:** 2026-11-19, on commit 5d67582
+- **Found:** 2026-11-19, on `feature/reliability`
 - **Area:** `file_commands.py` (upload and registry) and `server.py`
 - **Steps:** on a server with no text files yet, run `subfolder create txt001`, then `upload a.txt`.
 - **Expected:** `OK a.txt uploaded as ...`, or a clear `ERR`.
@@ -130,7 +136,7 @@ Copy this for each new bug, and link the fixing commit in **Status** once it's f
   - Refuse folder names that look like stored IDs, or keep stored files apart from user folders.
   - In `server.py`, only end the session for errors during the transfer itself.
 - **Test:** `test_b1_folder_named_like_the_next_id_breaks_uploads`
-- **Status:** open
+- **Status:** open, still present on main at 7337f26
 
 ### B2: Transfer times include the time spent answering prompts
 
@@ -138,11 +144,11 @@ Copy this for each new bug, and link the fixing commit in **Status** once it's f
 - **Area:** the stats calls in `file_commands.py`
 - **Steps:** upload a file, upload it again, and wait 10 seconds before answering `yes`.
 - **Expected:** the recorded upload time covers only the file transfer.
-- **Actual:** the upload's `duration_ms` includes the 10 seconds, so its MB/s comes out far too low. Downloads have the same problem with the wait for `GO`.
+- **Actual:** the recorded upload time includes the 10 seconds, so its MB/s comes out far too low. Downloads have the same problem with the wait for `GO`.
 - **Cause:** the timer starts when the command arrives, not when the file bytes start moving.
 - **Suggested fix:** start the upload timer after `READY` is sent, and the download timer after `GO` arrives.
-- **Test:** `test_b2_upload_time_does_not_include_the_overwrite_question`
-- **Status:** open
+- **Test:** `test_transfer_times_leave_out_the_time_spent_answering`
+- **Status:** fixed by Nathan in 7cc92ff ("Time only the file bytes when recording transfer duration")
 
 ### B3: Restarting the server erases the saved stats
 
@@ -154,7 +160,7 @@ Copy this for each new bug, and link the fixing commit in **Status** once it's f
 - **Cause:** a new `Collector` starts with no events, and its first save replaces the whole file.
 - **Suggested fix:** load the existing events when the `Collector` is created, or append each event as one line to a JSON Lines file.
 - **Test:** `test_b3_stats_from_before_a_restart_are_kept`
-- **Status:** open
+- **Status:** open, still present on main at 7337f26
 
 ### B4: The stats file slows every command down as it grows
 
@@ -174,4 +180,16 @@ Copy this for each new bug, and link the fixing commit in **Status** once it's f
 - **Actual:** every event rewrites the whole file while holding a lock that every client thread shares. Each command records 1 or 2 events, so after a few thousand commands every client waits on the stats file. With 3 clients, the experiments would partly be measuring the stats module rather than the network.
 - **Suggested fix:** append one line per event instead of rewriting the file. That would also fix B3.
 - **Test:** none, because timings change from machine to machine.
+- **Status:** open, still present on main at 7337f26
+
+### B5: A client test hangs on Windows
+
+- **Found:** 2026-11-29, on main at 7337f26
+- **Area:** `client.py` and `tests/test_client.py`
+- **Steps:** on Windows, run `python -m unittest tests.test_client`.
+- **Expected:** all 19 tests pass, as they do on Linux.
+- **Actual:** `test_cli_commands_and_confirmation` times out after 15 seconds. The other 18 pass.
+- **Cause:** the test pipes the username and password into `client.py`. On Windows, `getpass` reads straight from the keyboard and ignores piped input, so the client waits forever for the password.
+- **Suggested fix:** read the password with `input()` when input isn't coming from a terminal (`not sys.stdin.isatty()`), or skip this one test on Windows.
+- **Test:** `test_cli_commands_and_confirmation`
 - **Status:** open

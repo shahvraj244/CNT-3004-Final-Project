@@ -1,7 +1,6 @@
 #tests/test_stats.py
 #Checks that the server records what analysis.py needs for the report: connections, command
-#response times and transfers with their sizes and times. Skipped while analysis.py has no
-#collector (before main's analysis.py is merged into this branch).
+#response times and transfers with their sizes and times.
 
 import os
 import time
@@ -9,14 +8,9 @@ import unittest
 
 from tests import support
 from tests.support import ServerTest, unique
-
-try:
-    from analysis import Collector, collector, summarize
-except ImportError:
-    collector = None
+from analysis import Collector, collector, summarize
 
 
-@unittest.skipIf(collector is None, 'analysis.py has no collector on this branch yet')
 class StatsRecording(ServerTest):
 
     def setUp(self):
@@ -52,7 +46,7 @@ class StatsRecording(ServerTest):
         command = self.events(me, 'command')[0]
         self.assertEqual(command['details'], 'help')
         self.assertTrue(command['success'])
-        self.assertGreaterEqual(command['duration_ms'], 0)
+        self.assertGreaterEqual(command['duration_s'], 0)
 
     def test_a_failed_command_is_marked_unsuccessful(self):
         c = self.connect()
@@ -69,7 +63,7 @@ class StatsRecording(ServerTest):
             with self.subTest(kind=kind):
                 [event] = self.events(me, kind)
                 self.assertEqual((event['size_bytes'], event['success'], event['details']), (len(data), True, name))
-                self.assertGreater(event['duration_ms'], 0)
+                self.assertGreater(event['duration_s'], 0)
         summary = summarize(self.events(me))
         self.assertEqual((summary['uploads']['ok_count'], summary['downloads']['ok_count']), (1, 1))
         self.assertGreater(summary['uploads']['rate_mb_s_avg'], 0)
@@ -80,19 +74,23 @@ class StatsRecording(ServerTest):
         c.upload(name, b'second', answer='no')
         self.assertEqual([e['success'] for e in self.events(self.name_of(c), 'upload')], [True, False])
 
-    @unittest.expectedFailure
-    def test_b2_upload_time_does_not_include_the_overwrite_question(self):
-        '''Bug B2 in TESTING.md: the upload timer starts before EXISTS, so the seconds the user
-        spends answering yes/no count as transfer time and make MB/s look slower.'''
+    def test_transfer_times_leave_out_the_time_spent_answering(self):
+        '''Bug B2 in TESTING.md, fixed in 7cc92ff: only the file bytes are timed, so the
+        seconds a user takes to answer EXISTS or SIZE don't make MB/s look slower.'''
         c, name = self.connect(), unique('thinking.txt')
         c.upload(name, b'first')
         self.assertEqual(c.command(f'upload {name} 1000'), 'EXISTS')
-        time.sleep(1)  #the user thinks for a second
+        time.sleep(1)  #the user thinks for a second before answering yes
         self.assertEqual(c.command('yes'), 'READY')
         c.sock.sendall(bytes(1000))
         c.recv()
-        overwrite = self.events(self.name_of(c), 'upload')[-1]
-        self.assertLess(overwrite['duration_ms'], 500, 'sending 1000 bytes on localhost took over half a second')
+        self.assertEqual(c.start_download(name), 1000)
+        time.sleep(1)  #...and again before GO
+        c.finish_download(1000)
+        for kind in ('upload', 'download'):
+            with self.subTest(kind=kind):
+                timed = self.events(self.name_of(c), kind)[-1]['duration_s']
+                self.assertLess(timed, 0.5, 'moving 1000 bytes on localhost was timed at over half a second')
 
     @unittest.expectedFailure
     def test_b3_stats_from_before_a_restart_are_kept(self):

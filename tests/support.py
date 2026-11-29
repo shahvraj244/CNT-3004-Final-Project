@@ -1,7 +1,8 @@
 #tests/support.py
 #Shared setup for the tests. It starts the real server once, inside the test process, on a
-#free localhost port. Everything the server stores goes to a temporary folder (CNT_DATA_DIR),
-#so the tests never touch the project's server_storage/ or server_registry.json.
+#free localhost port, with a throwaway TLS certificate and test account. Everything the server
+#stores goes to a temporary folder (CNT_DATA_DIR), so the tests never touch the project's
+#server_storage/, server_registry.json, secrets/ or stats file.
 #
 #Import this module before anything that imports file_commands, because file_commands
 #reads CNT_DATA_DIR when it is first imported.
@@ -12,12 +13,16 @@ import itertools
 import os
 import shutil
 import socket
+import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
+from unittest import mock
 
 assert 'file_commands' not in sys.modules, 'import tests.support before file_commands'
 
@@ -42,9 +47,49 @@ for path in LEFTOVERS + [KEPT_FILE]:
     with open(path, 'wb') as f:
         f.write(b'left over from an earlier run')
 
+#--- TLS certificate and test account ---------------------------------------------------
+
+
+def _find_openssl():
+    '''openssl from PATH, or the copy that comes with Git for Windows. Git's folder is then
+    added to PATH, so tests/test_client.py, which runs plain "openssl", finds it too'''
+    found = shutil.which('openssl')
+    if found:
+        return found
+    #Git has two copies. The one in usr\bin can't open "nul" (os.devnull, used below)
+    git_openssl = r'C:\Program Files\Git\mingw64\bin\openssl.exe'
+    if os.path.exists(git_openssl):
+        os.environ['PATH'] = os.path.dirname(git_openssl) + os.pathsep + os.environ['PATH']
+        return git_openssl
+    raise RuntimeError('The tests need the openssl command: install OpenSSL or Git, or add it to PATH.')
+
+
+TLS_DIR = os.path.join(DATA_DIR, 'tls')
+os.makedirs(TLS_DIR)
+subprocess.run([_find_openssl(), 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
+                '-keyout', 'server.key', '-out', 'server.crt', '-config', os.devnull],
+               cwd=TLS_DIR, check=True, capture_output=True)
+os.environ['CNT_TLS_CERT'] = os.path.join(TLS_DIR, 'server.crt')
+os.environ['CNT_TLS_KEY'] = os.path.join(TLS_DIR, 'server.key')
+
+import auth  # noqa: E402
+
+#A real login hashes the password 600,000 times on purpose (about 0.2 s). This suite logs in
+#a few hundred times, so its test classes use a cheaper hash while they run (see ServerTest).
+#tests/test_client.py runs its own server, which always uses the real one.
+TEST_HASH_ITERATIONS = 1_000
+USERNAME, PASSWORD = 'tester', 'correct horse battery staple'
+USERS_DB = os.path.join(DATA_DIR, 'users.db')
+with mock.patch.object(auth, 'PBKDF2_ITERATIONS', TEST_HASH_ITERATIONS):
+    auth.add_user(Path(USERS_DB), USERNAME, PASSWORD)
+os.environ['CNT_USERS_DB'] = USERS_DB
+
 import file_commands as fc  # noqa: E402
 import server  # noqa: E402
 from protocol import recv_msg, send_msg  # noqa: E402
+
+server.analysis_menu = lambda: None  #the server's console menu would wait for keyboard input
 
 MB = 1024 * 1024
 
@@ -189,15 +234,28 @@ def peak_memory_mb():
 
 
 #--- a minimal client ------------------------------------------------------------------
-class Client:
-    '''speaks the protocol in PROTOCOL.md, like client.py will, but with no user prompts'''
+#These tests check the server, so the test client doesn't check the server's certificate.
+#tests/test_client.py checks that client.py does.
+CLIENT_TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+CLIENT_TLS.check_hostname = False
+CLIENT_TLS.verify_mode = ssl.CERT_NONE
 
-    def __init__(self, timeout=30, rcvbuf=None):
-        self.sock = socket.socket()
+
+class Client:
+    '''speaks the protocol in PROTOCOL.md like client.py, but with no user prompts.
+    By default it connects with TLS and logs in as the test account'''
+
+    def __init__(self, timeout=30, rcvbuf=None, tls=True, login=True):
+        raw = socket.socket()
         if rcvbuf:
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
-        self.sock.settimeout(timeout)
-        self.sock.connect((HOST, PORT))
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        raw.settimeout(timeout)
+        raw.connect((HOST, PORT))
+        self.sock = CLIENT_TLS.wrap_socket(raw) if tls else raw
+        if tls and login:
+            reply = self.command(f'login {USERNAME} {PASSWORD}')
+            if reply != 'OK Logged in.':
+                raise AssertionError(f'test login failed: {reply}')
 
     def close(self):
         self.sock.close()
@@ -258,10 +316,10 @@ class Client:
         self.sock.settimeout(seconds)
         try:
             return self.sock.recv(1) == b''
-        except ConnectionError:  #closed while unread bytes were still on their way
-            return True
         except socket.timeout:
             return False
+        except (ConnectionError, ssl.SSLError):  #closed while unread bytes were still on their way
+            return True
 
 
 class ServerTest(unittest.TestCase):
@@ -272,6 +330,10 @@ class ServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         start_server()
+        #only while this class runs, so other test files keep the real login hash
+        cheap_hash = mock.patch.object(auth, 'PBKDF2_ITERATIONS', TEST_HASH_ITERATIONS)
+        cheap_hash.start()
+        cls.addClassCleanup(cheap_hash.stop)
 
     def setUp(self):
         self._clients = []
